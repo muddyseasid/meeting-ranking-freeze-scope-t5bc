@@ -115,3 +115,99 @@ class TestSpaceMutexMatrix(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScopedEmergencyFreeze(unittest.TestCase):
+    def setUp(self) -> None:
+        self.matrix = SpaceMutexMatrixService()
+        self.rank = _rule(
+            "r_rank", "layer_rank", PriorityTier.MUTEX_DOMAIN_EXCLUSIVE, "rank_core", 80, 0, 500,
+            "2026-12-01T00:00:00Z", "2026-12-31T23:59:59Z", "neural_rank_v2",
+        )
+        self.nudge = _rule(
+            "r_nudge", "layer_nudge", PriorityTier.ORTHOGONAL_LAYER, "nudge", 50, 0, 1000,
+            "2026-12-01T00:00:00Z", "2026-12-31T23:59:59Z", "im_checkin_release_10min",
+        )
+
+    def _freeze(self, end_utc: str = "2026-12-31T23:59:59Z") -> ExperimentLayerRule:
+        return ExperimentLayerRule(
+            rule_id="freeze_exp_rank",
+            layer_id="layer_rank",
+            experiment_id="exp_rank",
+            tier=PriorityTier.EMERGENCY_FREEZE,
+            mutex_domain="rank_core",
+            salt="salt_rank_core_v2",
+            priority_weight=81,
+            bucket_start=0,
+            bucket_end=500,
+            start_utc="2026-12-01T00:00:00Z",
+            end_utc=end_utc,
+            strategy="baseline_safe_fallback",
+            freeze_target_experiment_id=self.rank.experiment_id,
+        )
+
+    def test_scoped_freeze_keeps_unrelated_orthogonal_running(self) -> None:
+        dec = self.matrix.arbitrate(
+            [self.rank, self.nudge, self._freeze()],
+            {"layer_rank": 100, "layer_nudge": 100},
+            "2026-12-06T08:00:00Z",
+            config_hash="scoped",
+        )
+        self.assertEqual(dec.freeze_scope.scope, "SCOPED_EXPERIMENT")
+        self.assertEqual(dec.freeze_scope.frozen_experiment_ids, ("exp_r_rank",))
+        assert dec.primary_rule is not None
+        self.assertEqual(dec.primary_rule.rule_id, "r_nudge")
+        self.assertEqual(dec.effective_strategy, "im_checkin_release_10min")
+        self.assertIn("EMERGENCY_FREEZE_SCOPED_TO_EXPERIMENT", dec.diagnostic_codes)
+
+    def test_scoped_freeze_outside_its_bucket_or_domain_does_not_suppress(self) -> None:
+        dec = self.matrix.arbitrate(
+            [self.rank, self.nudge, self._freeze()],
+            {"layer_rank": 700, "layer_nudge": 100},
+            "2026-12-06T08:00:00Z",
+            config_hash="scoped-bucket",
+        )
+        # rank bucket 700 is outside the freeze span [0, 500), so rank keeps running too.
+        self.assertEqual(dec.freeze_scope.scope, "NONE")
+        self.assertEqual(dec.freeze_scope.frozen_rule_ids, ())
+        self.assertNotIn("r_rank", [r.rule_id for r in dec.suppressed_rules])
+
+    def test_expired_freeze_recomputes_and_never_resurrects_offline_experiment(self) -> None:
+        expired = self._freeze(end_utc="2026-12-15T00:00:00Z")
+        dec_after = self.matrix.arbitrate(
+            [expired, self.nudge],
+            {"layer_nudge": 100},
+            "2026-12-20T08:00:00Z",
+            config_hash="expired",
+        )
+        self.assertEqual(dec_after.freeze_scope.scope, "NONE")
+        self.assertEqual(dec_after.suppressed_rules, ())
+        assert dec_after.primary_rule is not None
+        self.assertEqual(dec_after.primary_rule.rule_id, "r_nudge")
+
+    def test_unscoped_freeze_keeps_global_kill_switch(self) -> None:
+        global_freeze = ExperimentLayerRule(
+            rule_id="freeze_global",
+            layer_id="layer_rank",
+            experiment_id="exp_global",
+            tier=PriorityTier.EMERGENCY_FREEZE,
+            mutex_domain="global_emergency",
+            salt="emergency_freeze",
+            priority_weight=999,
+            bucket_start=0,
+            bucket_end=1000,
+            start_utc="2026-12-01T00:00:00Z",
+            end_utc="2027-01-01T00:00:00Z",
+            strategy="baseline_safe_fallback",
+        )
+        dec = self.matrix.arbitrate(
+            [self.rank, self.nudge, global_freeze],
+            {"layer_rank": 100, "layer_nudge": 100},
+            "2026-12-06T08:00:00Z",
+            config_hash="global",
+        )
+        assert dec.primary_rule is not None
+        self.assertEqual(dec.primary_rule.rule_id, "freeze_global")
+        self.assertEqual(dec.freeze_scope.scope, "GLOBAL_EMERGENCY")
+        self.assertEqual(dec.effective_strategy, "baseline_safe_fallback")
+        self.assertEqual(len(dec.suppressed_rules), 2)

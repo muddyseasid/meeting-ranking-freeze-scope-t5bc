@@ -7,6 +7,7 @@ from .contracts import (
     PRIORITY_TIER_RANK,
     ArbitrationDecision,
     ExperimentLayerRule,
+    FreezeScopeReport,
     LayerConflictRecord,
     PriorityTier,
     WindowOverlapIssue,
@@ -31,6 +32,100 @@ def _rule_sort_key(rule: ExperimentLayerRule) -> tuple[int, int, str, str]:
         rule.layer_id,
         rule.rule_id,
     )
+
+
+def _is_scoped_freeze(rule: ExperimentLayerRule) -> bool:
+    return rule.tier == PriorityTier.EMERGENCY_FREEZE and rule.freeze_target_experiment_id is not None
+
+
+def _scoped_freeze_matches(freeze: ExperimentLayerRule, rule: ExperimentLayerRule) -> bool:
+    """A scoped freeze only reaches the rule it names, inside the same mutex domain and layer."""
+    return (
+        rule.tier != PriorityTier.EMERGENCY_FREEZE
+        and rule.layer_id == freeze.layer_id
+        and rule.mutex_domain == freeze.mutex_domain
+        and rule.experiment_id == freeze.freeze_target_experiment_id
+    )
+
+
+def _compose_matching(
+    matching: list[ExperimentLayerRule],
+) -> tuple[
+    str,
+    list[ExperimentLayerRule],
+    list[ExperimentLayerRule],
+    list[LayerConflictRecord],
+    FreezeScopeReport,
+]:
+    """Removes rules hit by matched freezes and returns the survivors plus the actual freeze scope.
+
+    Returns (kind, survivors, frozen, conflicts, freeze_scope) where kind is "UNSCOPED_FREEZE"
+    when a global kill-switch matched (nothing survives), "SCOPED_FREEZE" when only named
+    experiments were frozen, or "" when no freeze matched. ``continued_rule_ids`` in the
+    returned scope is filled in by ``arbitrate`` after the remaining rule composition runs.
+    """
+    freezes = sorted((r for r in matching if r.tier == PriorityTier.EMERGENCY_FREEZE), key=_rule_sort_key)
+    if not freezes:
+        return "", list(matching), [], [], FreezeScopeReport()
+
+    unscoped = [f for f in freezes if not _is_scoped_freeze(f)]
+
+    frozen: list[ExperimentLayerRule] = []
+    conflicts: list[LayerConflictRecord] = []
+
+    if unscoped:
+        dominant = unscoped[0]
+        survivors: list[ExperimentLayerRule] = []
+        for rule in matching:
+            if rule.rule_id == dominant.rule_id:
+                continue
+            conflicts.append(
+                LayerConflictRecord(
+                    winning_rule_id=dominant.rule_id,
+                    suppressed_rule_id=rule.rule_id,
+                    winning_tier=dominant.tier.value,
+                    suppressed_tier=rule.tier.value,
+                    reason_code="SUPPRESSED_BY_EMERGENCY_FREEZE",
+                )
+            )
+        scope = FreezeScopeReport(
+            scope="GLOBAL_EMERGENCY",
+            freeze_rule_ids=(dominant.rule_id,),
+            frozen_rule_ids=tuple(r.rule_id for r in matching if r.rule_id != dominant.rule_id),
+            frozen_experiment_ids=tuple(
+                sorted({r.experiment_id for r in matching if r.rule_id != dominant.rule_id})
+            ),
+            suppressed_rule_ids=tuple(c.suppressed_rule_id for c in conflicts),
+            effective_until_utc=dominant.end_utc,
+        )
+        return "UNSCOPED_FREEZE", survivors, frozen, conflicts, scope
+
+    # Only scoped freezes matched: freeze exactly the named experiments.
+    survivors = [r for r in matching if r.tier != PriorityTier.EMERGENCY_FREEZE]
+    for freeze in freezes:
+        for rule in list(survivors):
+            if _scoped_freeze_matches(freeze, rule):
+                survivors.remove(rule)
+                frozen.append(rule)
+                conflicts.append(
+                    LayerConflictRecord(
+                        winning_rule_id=freeze.rule_id,
+                        suppressed_rule_id=rule.rule_id,
+                        winning_tier=freeze.tier.value,
+                        suppressed_tier=rule.tier.value,
+                        reason_code="SCOPED_EMERGENCY_FREEZE",
+                    )
+                )
+    scope = FreezeScopeReport(
+        scope="SCOPED_EXPERIMENT",
+        freeze_rule_ids=tuple(f.rule_id for f in freezes),
+        freeze_target_experiment_ids=tuple(sorted({f.freeze_target_experiment_id for f in freezes if f.freeze_target_experiment_id})),
+        frozen_rule_ids=tuple(r.rule_id for r in frozen),
+        frozen_experiment_ids=tuple(sorted({r.experiment_id for r in frozen})),
+        suppressed_rule_ids=tuple(r.rule_id for r in frozen),
+        effective_until_utc=freezes[0].end_utc,
+    )
+    return "SCOPED_FREEZE", survivors, frozen, conflicts, scope
 
 
 class SpaceMutexMatrixService:
@@ -168,7 +263,55 @@ class SpaceMutexMatrixService:
         if overlap_issues:
             diagnostics.append("TIME_WINDOW_OVERLAP_DETECTED")
 
-        if not matching:
+        freeze_kind, candidates, frozen, freeze_conflicts, freeze_scope = _compose_matching(matching)
+        suppressed: list[ExperimentLayerRule] = list(frozen)
+        conflicts: list[LayerConflictRecord] = list(freeze_conflicts)
+        primary_freeze = next(
+            (r for r in sorted(matching, key=_rule_sort_key) if r.rule_id in freeze_scope.freeze_rule_ids),
+            None,
+        )
+
+        if freeze_kind == "UNSCOPED_FREEZE":
+            diagnostics.append("EMERGENCY_FREEZE_ACTIVE")
+            assert primary_freeze is not None
+            primary = primary_freeze
+            suppressed = [r for r in matching if r.rule_id != primary.rule_id]
+            if conflicts:
+                diagnostics.append("RULE_CONFLICT_RESOLVED")
+            return ArbitrationDecision(
+                config_hash=config_hash,
+                query_epoch_utc=query_epoch,
+                primary_rule=primary,
+                active_orthogonal_rules=(),
+                suppressed_rules=tuple(suppressed),
+                conflicts=tuple(conflicts),
+                overlap_issues=overlap_issues,
+                effective_strategy=primary.strategy,
+                diagnostic_codes=tuple(diagnostics),
+                cache_hit=cache_hit,
+                freeze_scope=freeze_scope,
+            )
+
+        if freeze_kind == "SCOPED_FREEZE":
+            diagnostics.append("EMERGENCY_FREEZE_SCOPED_TO_EXPERIMENT")
+            if conflicts:
+                diagnostics.append("RULE_CONFLICT_RESOLVED")
+            if not candidates:
+                diagnostics.append("NO_MATCHING_RULE_DEFAULT_BASELINE")
+                return ArbitrationDecision(
+                    config_hash=config_hash,
+                    query_epoch_utc=query_epoch,
+                    primary_rule=None,
+                    active_orthogonal_rules=(),
+                    suppressed_rules=tuple(suppressed),
+                    conflicts=tuple(conflicts),
+                    overlap_issues=overlap_issues,
+                    effective_strategy="baseline_safe_fallback",
+                    diagnostic_codes=tuple(diagnostics),
+                    cache_hit=cache_hit,
+                    freeze_scope=freeze_scope,
+                )
+        if not candidates:
             diagnostics.append("NO_MATCHING_RULE_DEFAULT_BASELINE")
             return ArbitrationDecision(
                 config_hash=config_hash,
@@ -183,31 +326,44 @@ class SpaceMutexMatrixService:
                 cache_hit=cache_hit,
             )
 
-        sorted_matches = sorted(matching, key=_rule_sort_key)
+        sorted_matches = sorted(candidates, key=_rule_sort_key)
         primary = sorted_matches[0]
-        suppressed: list[ExperimentLayerRule] = []
-        conflicts: list[LayerConflictRecord] = []
+        conflicts: list[LayerConflictRecord] = list(freeze_conflicts)
         active_orthogonal: list[ExperimentLayerRule] = []
 
-        if primary.tier == PriorityTier.EMERGENCY_FREEZE:
-            diagnostics.append("EMERGENCY_FREEZE_ACTIVE")
-            for other in sorted_matches[1:]:
-                suppressed.append(other)
+        seen_mutex_domains: dict[str, ExperimentLayerRule] = {primary.mutex_domain: primary}
+        if primary.tier == PriorityTier.ORTHOGONAL_LAYER:
+            active_orthogonal.append(primary)
+        for candidate in sorted_matches[1:]:
+            if candidate.tier == PriorityTier.BASELINE_FALLBACK:
+                suppressed.append(candidate)
                 conflicts.append(
                     LayerConflictRecord(
                         winning_rule_id=primary.rule_id,
-                        suppressed_rule_id=other.rule_id,
+                        suppressed_rule_id=candidate.rule_id,
                         winning_tier=primary.tier.value,
-                        suppressed_tier=other.tier.value,
-                        reason_code="SUPPRESSED_BY_EMERGENCY_FREEZE",
+                        suppressed_tier=candidate.tier.value,
+                        reason_code="BASELINE_PREEMPTED_BY_ACTIVE_EXPERIMENT",
                     )
                 )
-        else:
-            seen_mutex_domains: dict[str, ExperimentLayerRule] = {primary.mutex_domain: primary}
-            if primary.tier == PriorityTier.ORTHOGONAL_LAYER:
-                active_orthogonal.append(primary)
-            for candidate in sorted_matches[1:]:
-                if candidate.tier == PriorityTier.BASELINE_FALLBACK:
+                continue
+
+            domain_winner = seen_mutex_domains.get(candidate.mutex_domain)
+            if domain_winner is not None:
+                suppressed.append(candidate)
+                conflicts.append(
+                    LayerConflictRecord(
+                        winning_rule_id=domain_winner.rule_id,
+                        suppressed_rule_id=candidate.rule_id,
+                        winning_tier=domain_winner.tier.value,
+                        suppressed_tier=candidate.tier.value,
+                        reason_code="MUTEX_DOMAIN_CONFLICT",
+                    )
+                )
+                continue
+
+            if candidate.tier == PriorityTier.MUTEX_DOMAIN_EXCLUSIVE:
+                if primary.tier == PriorityTier.MUTEX_DOMAIN_EXCLUSIVE:
                     suppressed.append(candidate)
                     conflicts.append(
                         LayerConflictRecord(
@@ -215,42 +371,14 @@ class SpaceMutexMatrixService:
                             suppressed_rule_id=candidate.rule_id,
                             winning_tier=primary.tier.value,
                             suppressed_tier=candidate.tier.value,
-                            reason_code="BASELINE_PREEMPTED_BY_ACTIVE_EXPERIMENT",
+                            reason_code="EXCLUSIVE_TIER_PREEMPTED",
                         )
                     )
                     continue
-
-                domain_winner = seen_mutex_domains.get(candidate.mutex_domain)
-                if domain_winner is not None:
-                    suppressed.append(candidate)
-                    conflicts.append(
-                        LayerConflictRecord(
-                            winning_rule_id=domain_winner.rule_id,
-                            suppressed_rule_id=candidate.rule_id,
-                            winning_tier=domain_winner.tier.value,
-                            suppressed_tier=candidate.tier.value,
-                            reason_code="MUTEX_DOMAIN_CONFLICT",
-                        )
-                    )
-                    continue
-
-                if candidate.tier == PriorityTier.MUTEX_DOMAIN_EXCLUSIVE:
-                    if primary.tier == PriorityTier.MUTEX_DOMAIN_EXCLUSIVE:
-                        suppressed.append(candidate)
-                        conflicts.append(
-                            LayerConflictRecord(
-                                winning_rule_id=primary.rule_id,
-                                suppressed_rule_id=candidate.rule_id,
-                                winning_tier=primary.tier.value,
-                                suppressed_tier=candidate.tier.value,
-                                reason_code="EXCLUSIVE_TIER_PREEMPTED",
-                            )
-                        )
-                        continue
-                    seen_mutex_domains[candidate.mutex_domain] = candidate
-                elif candidate.tier == PriorityTier.ORTHOGONAL_LAYER:
-                    seen_mutex_domains[candidate.mutex_domain] = candidate
-                    active_orthogonal.append(candidate)
+                seen_mutex_domains[candidate.mutex_domain] = candidate
+            elif candidate.tier == PriorityTier.ORTHOGONAL_LAYER:
+                seen_mutex_domains[candidate.mutex_domain] = candidate
+                active_orthogonal.append(candidate)
 
         if conflicts:
             diagnostics.append("RULE_CONFLICT_RESOLVED")
@@ -259,6 +387,20 @@ class SpaceMutexMatrixService:
             r.strategy for r in active_orthogonal if r.rule_id != primary.rule_id
         ]
         effective_strategy = "+".join(strategies)
+
+        if freeze_kind == "SCOPED_FREEZE":
+            running_ids = {primary.rule_id} | {r.rule_id for r in active_orthogonal}
+            continued_ids = tuple(sorted(running_ids))
+            freeze_scope = FreezeScopeReport(
+                scope=freeze_scope.scope,
+                freeze_rule_ids=freeze_scope.freeze_rule_ids,
+                freeze_target_experiment_ids=freeze_scope.freeze_target_experiment_ids,
+                frozen_rule_ids=freeze_scope.frozen_rule_ids,
+                frozen_experiment_ids=freeze_scope.frozen_experiment_ids,
+                continued_rule_ids=continued_ids,
+                suppressed_rule_ids=freeze_scope.suppressed_rule_ids,
+                effective_until_utc=freeze_scope.effective_until_utc,
+            )
 
         return ArbitrationDecision(
             config_hash=config_hash,
@@ -271,4 +413,5 @@ class SpaceMutexMatrixService:
             effective_strategy=effective_strategy,
             diagnostic_codes=tuple(diagnostics),
             cache_hit=cache_hit,
+            freeze_scope=freeze_scope,
         )

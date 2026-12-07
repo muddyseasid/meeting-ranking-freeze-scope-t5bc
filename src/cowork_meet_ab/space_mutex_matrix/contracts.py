@@ -36,6 +36,11 @@ class ExperimentLayerRule:
     strategy: str
     expected_split: dict[str, float] = field(default_factory=dict)
     enabled: bool = True
+    # A scoped EMERGENCY_FREEZE only suppresses the experiment named here inside
+    # its own mutex domain. An unscoped freeze keeps the legacy global kill-switch
+    # semantics and suppresses every matching rule.
+    freeze_target_experiment_id: str | None = None
+    freeze_source_rule_id: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ExperimentLayerRule:
@@ -56,6 +61,10 @@ class ExperimentLayerRule:
             strategy=str(raw.get("strategy", "baseline_rank")),
             expected_split={str(k): float(v) for k, v in (raw.get("expected_split") or {}).items()},
             enabled=bool(raw.get("enabled", True)),
+            freeze_target_experiment_id=(
+                str(raw["freeze_target_experiment_id"]) if raw.get("freeze_target_experiment_id") else None
+            ),
+            freeze_source_rule_id=str(raw["freeze_source_rule_id"]) if raw.get("freeze_source_rule_id") else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -74,6 +83,8 @@ class ExperimentLayerRule:
             "strategy": self.strategy,
             "expected_split": dict(self.expected_split),
             "enabled": self.enabled,
+            "freeze_target_experiment_id": self.freeze_target_experiment_id,
+            "freeze_source_rule_id": self.freeze_source_rule_id,
         }
 
 
@@ -122,6 +133,32 @@ class LayerConflictRecord:
 
 
 @dataclass(frozen=True)
+class FreezeScopeReport:
+    """Actual blast radius of the emergency freezes that matched a routing decision."""
+
+    scope: str = "NONE"
+    freeze_rule_ids: tuple[str, ...] = ()
+    freeze_target_experiment_ids: tuple[str, ...] = ()
+    frozen_rule_ids: tuple[str, ...] = ()
+    frozen_experiment_ids: tuple[str, ...] = ()
+    continued_rule_ids: tuple[str, ...] = ()
+    suppressed_rule_ids: tuple[str, ...] = ()
+    effective_until_utc: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "freeze_rule_ids": list(self.freeze_rule_ids),
+            "freeze_target_experiment_ids": list(self.freeze_target_experiment_ids),
+            "frozen_rule_ids": list(self.frozen_rule_ids),
+            "frozen_experiment_ids": list(self.frozen_experiment_ids),
+            "continued_rule_ids": list(self.continued_rule_ids),
+            "suppressed_rule_ids": list(self.suppressed_rule_ids),
+            "effective_until_utc": self.effective_until_utc,
+        }
+
+
+@dataclass(frozen=True)
 class ArbitrationDecision:
     config_hash: str
     query_epoch_utc: float
@@ -133,6 +170,7 @@ class ArbitrationDecision:
     effective_strategy: str
     diagnostic_codes: tuple[str, ...]
     cache_hit: bool
+    freeze_scope: FreezeScopeReport = field(default_factory=FreezeScopeReport)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,4 +184,5 @@ class ArbitrationDecision:
             "effective_strategy": self.effective_strategy,
             "diagnostic_codes": list(self.diagnostic_codes),
             "cache_hit": self.cache_hit,
+            "freeze_scope": self.freeze_scope.to_dict(),
         }

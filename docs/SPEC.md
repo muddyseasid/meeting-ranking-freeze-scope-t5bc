@@ -14,6 +14,8 @@
   - `MUTEX_DOMAIN_EXCLUSIVE = 1`
   - `ORTHOGONAL_LAYER = 2`
   - `BASELINE_FALLBACK = 3`
+- **封停范围（scoped freeze）**：`EMERGENCY_FREEZE` 规则可携带 `freeze_target_experiment_id`。携带时只封停同 `(layer_id, mutex_domain)` 内该实验的规则，其它互斥域与正交层实验继续运行；未携带时为全局急停，压制全部命中规则。
+- **回切封停窗口**：回切注入的封停规则继承失败实验自身的 `start_utc` / `end_utc` 与 `bucket_start` / `bucket_end`，不额外延长生命周期。窗口结束后该封停规则按半开区间自然失效，分流对当时的在册规则重新计算。
 - **半开区间约束**：规则生效需满足 `start_epoch_utc <= query_epoch_utc < end_epoch_utc` 且 `bucket_start <= bucket < bucket_end`。同 `(layer_id, mutex_domain)` 内两条规则当且仅当 `max(s1, s2) < min(e1, e2)` 且 `max(b1_start, b2_start) < min(b1_end, b2_end)` 时判定 `TIME_WINDOW_OVERLAP`。
 
 ## 3. SRM 卡方检验与 Welford 方差 (`srm_traffic_probe`)
@@ -29,4 +31,5 @@
 
 ## 5. 事务乐观锁与台账快照 (`meet_exp_registry`, `cowork_ab_ledger`)
 - **乐观锁**：`BEGIN IMMEDIATE` 下校验 `expected_version == active_version`，失配抛 `StaleRevisionError`（HTTP 409）。
+- **回切合成**：回切以当前在册版本为底，而不是整块覆盖为旧目标版本。目标版本中仍在册的规则恢复为目标属性；回切前已发布的新增无关规则继续生效；目标版本中已下线（当前在册缺失）的规则不会因回切复活接单；上一轮回切遗留的封停规则先被清除，再按需注入本轮唯一封停规则。
 - **哈希链与原子导出**：每条凭证以 `GENESIS_HASH = "0" * 64` 起链计算 `sha256(canonical_json)`；导出经同目录临时文件 `fsync` 后通过 `os.replace` 原子替换目标文件。

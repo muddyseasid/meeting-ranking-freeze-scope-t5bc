@@ -120,6 +120,71 @@ class MeetExpRegistryService:
         broadcast = self._broadcast_invalidation(revision.version_id, prev_hash, revision.config_hash)
         return revision, broadcast
 
+    def _build_scoped_freeze(
+        self, source_rule: dict[str, Any], experiment_id: str, version_id: int
+    ) -> dict[str, Any]:
+        """Builds an emergency freeze that only covers the failing experiment's own domain and split.
+
+        The freeze window is derived from the experiment's own half-open window, so the freeze
+        expires together with the experiment and routing falls back to recomputing on live rules.
+        """
+        return {
+            "rule_id": f"freeze:{experiment_id}:{source_rule['rule_id']}:v{version_id}",
+            "layer_id": str(source_rule["layer_id"]),
+            "experiment_id": experiment_id,
+            "tier": "EMERGENCY_FREEZE",
+            "mutex_domain": str(source_rule.get("mutex_domain", source_rule["layer_id"])),
+            "salt": str(source_rule.get("salt", "emergency_freeze")),
+            "priority_weight": int(source_rule.get("priority_weight", 0)) + 1,
+            "bucket_start": int(source_rule.get("bucket_start", 0)),
+            "bucket_end": int(source_rule.get("bucket_end", 1000)),
+            "start_utc": str(source_rule["start_utc"]),
+            "end_utc": str(source_rule["end_utc"]),
+            "strategy": "baseline_safe_fallback",
+            "expected_split": {"control": 1.0},
+            "enabled": True,
+            "freeze_target_experiment_id": experiment_id,
+            "freeze_source_rule_id": str(source_rule["rule_id"]),
+        }
+
+    def _compose_rollback_layers(
+        self,
+        prev: ExperimentRevision | None,
+        target: ExperimentRevision,
+        freeze_experiment_id: str | None,
+        new_version_id: int,
+    ) -> list[dict[str, Any]]:
+        """Merges a rollback target against the live revision instead of restoring a stale snapshot.
+
+        - Rules that exist both live and in the target are restored to the target attributes.
+        - Rules added after the target stay live, so concurrent unrelated publishes keep running.
+        - Target rules that are no longer live are not re-added, so decommissioned experiments
+          cannot come back and take orders.
+        - Any freeze rule left over from an earlier rollback is dropped; a fresh, scoped freeze
+          is injected only for an experiment that is still live.
+        """
+        live_layers = [dict(layer) for layer in (prev.layers if prev is not None else target.layers)]
+        target_by_rule_id = {str(layer["rule_id"]): layer for layer in target.layers}
+
+        merged: list[dict[str, Any]] = []
+        for layer in live_layers:
+            if str(layer.get("tier")) == "EMERGENCY_FREEZE":
+                continue
+            target_layer = target_by_rule_id.get(str(layer["rule_id"]))
+            merged.append(dict(target_layer) if target_layer is not None else layer)
+
+        if freeze_experiment_id:
+            frozen_sources = [
+                layer
+                for layer in merged
+                if str(layer.get("experiment_id")) == freeze_experiment_id
+                and str(layer.get("tier")) != "EMERGENCY_FREEZE"
+            ]
+            for live_rule in frozen_sources:
+                merged.append(self._build_scoped_freeze(live_rule, freeze_experiment_id, new_version_id))
+
+        return merged
+
     def rollback_to_version(
         self,
         expected_version: int,
@@ -134,26 +199,12 @@ class MeetExpRegistryService:
         prev = self.get_active_revision()
         prev_hash = prev.config_hash if prev is not None else ""
 
-        rolled_layers = [dict(layer) for layer in target.layers]
-        if freeze_experiment_id:
-            rolled_layers.append(
-                {
-                    "rule_id": f"freeze_{freeze_experiment_id}_v{expected_version + 1}",
-                    "layer_id": "layer_room_rank",
-                    "experiment_id": freeze_experiment_id,
-                    "tier": "EMERGENCY_FREEZE",
-                    "mutex_domain": "global_emergency",
-                    "salt": "emergency_freeze",
-                    "priority_weight": 999,
-                    "bucket_start": 0,
-                    "bucket_end": 1000,
-                    "start_utc": "2026-01-01T00:00:00Z",
-                    "end_utc": "2028-01-01T00:00:00Z",
-                    "strategy": "baseline_safe_fallback",
-                    "expected_split": {"control": 1.0},
-                    "enabled": True,
-                }
-            )
+        rolled_layers = self._compose_rollback_layers(
+            prev,
+            target,
+            freeze_experiment_id,
+            new_version_id=expected_version + 1,
+        )
 
         config_hash = compute_config_hash(
             target.policy,

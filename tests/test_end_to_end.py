@@ -70,7 +70,8 @@ class TestEndToEndCoworkMeetAB(unittest.TestCase):
         self.assertEqual(self.orch.ledger.active_config_hash, new_hash)
         self.assertEqual(self.orch.matrix.cache_stats()["cached_entries"], 0)
 
-        # Subsequent routing uses the new EMERGENCY_FREEZE rolled-back config
+        # Subsequent routing keeps the failing ranking experiment frozen but does not stop
+        # unrelated orthogonal experiments (check-in nudge still runs independently).
         post = self.orch.route_meeting_request(
             {
                 "request_id": "req-post-rollback",
@@ -83,7 +84,16 @@ class TestEndToEndCoworkMeetAB(unittest.TestCase):
             }
         )
         self.assertEqual(post["version_id"], 2)
-        self.assertEqual(post["effective_strategy"], "baseline_safe_fallback")
+        self.assertEqual(post["arbitration"]["freeze_scope"]["scope"], "SCOPED_EXPERIMENT")
+        self.assertEqual(
+            post["arbitration"]["freeze_scope"]["frozen_experiment_ids"], ["exp_neural_proximity_v2"]
+        )
+        self.assertEqual(post["arbitration"]["freeze_scope"]["continued_rule_ids"], ["rule_baseline_global"])
+        self.assertEqual(post["effective_strategy"], "heuristic_proximity_rank")
+        self.assertNotIn(
+            "exp_neural_proximity_v2",
+            [r["experiment_id"] for r in post["arbitration"]["active_orthogonal_rules"]],
+        )
 
     def test_http_server_routes_health_pipeline_and_conflict(self) -> None:
         server = create_server("127.0.0.1", 0, self.orch)

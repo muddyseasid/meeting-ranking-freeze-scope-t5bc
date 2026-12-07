@@ -28,6 +28,9 @@
 | 冷门时段空实验组或零转化/全转化对照组 | 相对提升率或双比例检验抛出除零异常 | 显式识别 `EMPTY_*_ARM`、`ZERO_CONVERSION_CONTROL` 与退化方差态并安全返回 Wilson 区间 | `src/cowork_meet_ab/room_uplift_eval/service.py` | `tests/test_room_uplift_eval.py::TestRoomUpliftEval::test_empty_and_zero_conversion_guards` |
 | 跨区访客请求或低证据平坦 Logits 污染实验 | 未校准概率误放行导致实验指标污染与误判 | 温度缩放校准后计算 Helmholtz 自由能并联合园区白名单执行 OOD 拒判与基线隔离 | `src/cowork_meet_ab/room_guard_eval/service.py` | `tests/test_room_guard_eval.py::TestRoomGuardEval::test_helmholtz_free_energy_and_cross_region_isolation` |
 | 换版或熔断回切后下游缓存仍保留旧策略 | 请求继续命中失效实验桶或按旧阈值放行 | `meet_exp_registry` 提交新版本后生成 `config_hash` 并广播失效矩阵、熔断器与台账三处缓存 | `src/cowork_meet_ab/meet_exp_registry/service.py` | `tests/test_end_to_end.py::TestEndToEndCoworkMeetAB::test_breaker_rollback_invalidates_downstream_caches` |
+| 爽约率超限回切后封停范围过宽或过窄 | 全局急停会连带停掉正常推荐；只按列表顺序封停又会漏掉故障排序 | 回切只注入覆盖失败实验自身 `(layer_id, mutex_domain, bucket)` 的定向 `EMERGENCY_FREEZE`（`freeze_target_experiment_id`），其它域与正交层（如签到提醒）继续运行；未定向的急停规则仍保留全局语义 | `src/cowork_meet_ab/meet_exp_registry/service.py` / `src/cowork_meet_ab/space_mutex_matrix/service.py` | `tests/test_meet_exp_registry.py::TestMeetExpRegistry::test_rollback_freeze_is_scoped_to_the_failing_experiment` |
+| 回切与并发发版交错 | 整块恢复旧快照会丢弃并发发布的无关改动，或让已下线实验复活接单 | 回切以当前在册版本为底做合成：保留并发新增规则、剔除目标中已下线规则，并替换旧封停规则 | `src/cowork_meet_ab/meet_exp_registry/service.py` | `tests/test_meet_exp_registry.py::TestMeetExpRegistry::test_rollback_keeps_concurrent_unrelated_publish_effective` |
+| 封停规则过期后仍压制分流 | 固定到 2028 的急停窗口会让过期封停持续生效 | 封停继承失败实验自身的半开窗口，过期即不再命中，分流对在册规则重新计算 | `src/cowork_meet_ab/space_mutex_matrix/service.py` | `tests/test_space_mutex_matrix.py::TestScopedEmergencyFreeze::test_expired_freeze_recomputes_and_never_resurrects_offline_experiment` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与传播一致性**：`registry_head` 与 `exp_revisions` 在 `BEGIN IMMEDIATE` 锁下严格递增 `version_id`，任何成功换版或回切同步更新 `cache_epochs` 并广播新 `config_hash` 至 `space_mutex_matrix`、`noshow_breaker_gate`、`cowork_ab_ledger`。

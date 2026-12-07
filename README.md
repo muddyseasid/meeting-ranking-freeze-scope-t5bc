@@ -9,7 +9,8 @@
 - **请求清洗与确定性分流**：`room_req_router` 清洗会议人数（含全角数字与中文后缀）、时长与投影投屏需求，并通过 SHA-256 盐值哈希完成正交层与互斥层分桶。
 - **互斥域优先级仲裁与半开时间窗校验**：`space_mutex_matrix` 按 `EMERGENCY_FREEZE > MUTEX_DOMAIN_EXCLUSIVE > ORTHOGONAL_LAYER > BASELINE_FALLBACK` 四档优先级仲裁规则冲突，并将混合时区时间统一折算为 UTC 后执行 `[start, end)` 半开窗口校验与同层重叠扫描。
 - **SRM 校验与 Welford 护栏监控**：`srm_traffic_probe` 使用纯标准库数学函数实现 Pearson 卡方 SRM 检验（含多自由度上尾不完全 Gamma 近似）与单趟 Welford 爽约率方差估计。
-- **爽约/取消/超时占用自动熔断**：`noshow_breaker_gate` 维护四态熔断状态机，在样本量与多信号阈值越界时自动触发回切基线。
+- **爽约/取消/超时占用自动熔断**：`noshow_breaker_gate` 维护四态熔断状态机，在样本量与多信号阈值越界时自动触发回切基线；回切注入的封停只覆盖故障实验自身互斥域，独立签到提醒等正交实验照常运行。
+- **定向回切与在册合成**：`meet_exp_registry` 回切以当前在册版本为底合成，保留并发发布的无关改动、不复活已下线实验，过期封停不再压制分流。
 - **数值稳定转化提升评估**：`room_uplift_eval` 采用平移 LogSumExp 与 Max-Shift Softmax 处理极端 Logits，并对空实验组、零转化与全转化退化分桶执行除零防护及 Wilson 区间估计。
 - **SQLite WAL 乐观锁与缓存失效广播**：`meet_exp_registry` 在 `BEGIN IMMEDIATE` 事务内校验 `expected_version` 防止过期提交覆盖，并在发布或熔断回切后更新 `config_hash` 同步失效下游三个子系统缓存。
 - **哈希链台账与原子快照导出**：`cowork_ab_ledger` 维护 SHA-256 哈希链分流与熔断凭证，支持全链篡改检测与同目录临时文件配合 `os.replace` 原子导出。
